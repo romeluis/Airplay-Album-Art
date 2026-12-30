@@ -5,7 +5,7 @@ server:
   port: 8765
 
 discovery:
-  # true: monitor every HomePod found on the network.
+  # true: monitor every HomePod and HomeView found on the network.
   # false: only the devices listed below.
   auto: true
 
@@ -15,7 +15,8 @@ cache:
   # dir: ~/Library/Caches/airplay-art
   max_mb: 1024
 
-# Used when discovery.auto is false, or to attach pairing credentials.
+# Only needed when discovery.auto is false. HomeViews are paired with
+# `uv run airplay-art pair`, which stores their credentials elsewhere.
 # Find identifiers with: uv run atvremote scan
 homepods:
   - name: Living Room

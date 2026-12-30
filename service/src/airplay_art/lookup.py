@@ -7,7 +7,7 @@ Common when casting from phone apps. Resolution order (all keyless APIs):
 3. iTunes search — fuzzy ranking, last resort.
 
 Every non-exact result is validated against the track's artist AND title/album
-before use — a confidently wrong cover is worse than the black fallback.
+before use — a confidently wrong cover is worse than the placeholder.
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ from pyatv import interface
 
 log = logging.getLogger(__name__)
 
-_TIMEOUT = aiohttp.ClientTimeout(total=10)
+_TIMEOUT = aiohttp.ClientTimeout(total=6)  # per request
 _ITUNES_LOOKUP_URL = "https://itunes.apple.com/lookup"
 _ITUNES_SEARCH_URL = "https://itunes.apple.com/search"
 _DEEZER_TRACK_URL = "https://api.deezer.com/search"
@@ -29,43 +29,40 @@ _SEARCH_LIMIT = 25
 
 
 async def fetch_supplementary_artwork(ps: interface.Playing) -> bytes | None:
-    """Returns raw image bytes for the playing track, or None."""
-    try:
-        async with aiohttp.ClientSession(timeout=_TIMEOUT) as session:
-            url = await _resolve_artwork_url(session, ps)
-            if url is None:
-                return None
-            async with session.get(url) as resp:
-                resp.raise_for_status()
-                return await resp.read()
-    except aiohttp.ClientError as exc:
-        log.warning("supplementary artwork lookup failed: %s", exc)
-        return None
+    """Returns raw image bytes for the playing track, or None.
+
+    Providers are independent: one being unreachable, slow or returning junk
+    only means the next one is tried.
+    """
+    async with aiohttp.ClientSession(timeout=_TIMEOUT) as session:
+        for provider in (_itunes_lookup_url, _deezer_url, _itunes_search_url):
+            try:
+                url = await provider(session, ps)
+                if url is None:
+                    continue
+                async with session.get(url) as resp:
+                    resp.raise_for_status()
+                    return await resp.read()
+            except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
+                log.warning("artwork provider %s failed: %r", provider.__name__, exc)
+    return None
 
 
-async def _resolve_artwork_url(session: aiohttp.ClientSession, ps: interface.Playing) -> str | None:
+async def _itunes_lookup_url(session: aiohttp.ClientSession, ps: interface.Playing) -> str | None:
     store_id = getattr(ps, "itunes_store_identifier", None)
-    if store_id:
-        results = await _itunes_query(session, _ITUNES_LOOKUP_URL, {"id": str(store_id)})
-        if results:
-            url = _itunes_artwork_url(results[0])
-            if url:
-                return url
-
-    artist = ps.artist or ""
-    if not artist:
+    if not store_id:
         return None
-
-    url = await _deezer_url(session, ps, artist)
-    if url:
-        return url
-    return await _itunes_search_url(session, ps, artist)
+    results = await _itunes_query(session, _ITUNES_LOOKUP_URL, {"id": str(store_id)})
+    return _itunes_artwork_url(results[0]) if results else None
 
 
 # -- Deezer ------------------------------------------------------------------
 
 
-async def _deezer_url(session: aiohttp.ClientSession, ps: interface.Playing, artist: str) -> str | None:
+async def _deezer_url(session: aiohttp.ClientSession, ps: interface.Playing) -> str | None:
+    artist = ps.artist
+    if not artist:
+        return None
     # Deezer credits only the primary artist; strip collaborators for the query
     # ("Kali Uchis & SZA" -> "Kali Uchis"). Validation still uses the full name.
     q_artist = _primary_artist(artist)
@@ -97,7 +94,10 @@ def _primary_artist(artist: str) -> str:
 # -- iTunes ------------------------------------------------------------------
 
 
-async def _itunes_search_url(session: aiohttp.ClientSession, ps: interface.Playing, artist: str) -> str | None:
+async def _itunes_search_url(session: aiohttp.ClientSession, ps: interface.Playing) -> str | None:
+    artist = ps.artist
+    if not artist:
+        return None
     # The combined-term search is fuzzy (may bury the exact track), so also
     # try attribute-scoped searches on the bare title/album name.
     attempts: list[tuple[dict, str, str]] = []

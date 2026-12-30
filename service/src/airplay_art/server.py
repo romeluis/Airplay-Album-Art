@@ -19,6 +19,7 @@ from .art import BLACK_ART, ProcessedArt
 log = logging.getLogger(__name__)
 
 KEEPALIVE_SECONDS = 5
+DEFAULT_FADE_MS = 600  # ordinary track change
 
 
 def _art_frame(art: ProcessedArt) -> bytes:
@@ -83,8 +84,8 @@ class Broadcaster:
         position: float = 0.0,
         duration: float = 0.0,
         art_pending: bool = False,
-        art_id: str | None = None,
-        separator: bool | None = None,
+        mixing: bool = False,
+        fade_ms: int = DEFAULT_FADE_MS,
     ) -> None:
         if not playing:
             self._playing_fields = None
@@ -97,8 +98,10 @@ class Broadcaster:
                 "duration": duration,
                 "ts": time.time(),
                 "art_pending": art_pending,
-                "art_id": art_id if art_id is not None else self._art.art_id,
-                "separator": separator if separator is not None else self._art.separator,
+                "art_id": self._art.art_id,
+                "separator": self._art.separator,
+                "mixing": mixing,
+                "fade_ms": fade_ms,
             }
             self._state_msg = json.dumps(self._playing_fields)
         self._broadcast(self._state_msg)
