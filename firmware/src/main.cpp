@@ -18,7 +18,9 @@
 
 #include "audio_analyzer.h"
 #include "canvas.h"
+#include "cover_transition.h"
 #include "mode_button.h"
+#include "ota.h"
 #include "secrets.h"
 #include "visualizer.h"
 
@@ -35,6 +37,8 @@ static constexpr size_t kArtFrameLen = kArtIdLen + CANVAS_PX * 2;
 static constexpr uint32_t kWsReconnectMs = 2000;
 static constexpr uint8_t kBaseBrightness = 96;
 static constexpr uint32_t kVisualizerFrameMs = 33;
+static constexpr uint32_t kTransitionFrameMs = 33;
+static constexpr uint32_t kDefaultFadeMs = 600;  // when the server sends no fade_ms
 
 static constexpr uint16_t gray565(uint8_t g) {
   return (uint16_t)(((g >> 3) << 11) | ((g >> 2) << 5) | (g >> 3));
@@ -82,7 +86,9 @@ static const char* displayModeName(DisplayMode mode) {
 #endif
 
 // Latest artwork received from the server.
-static uint16_t artBuf[CANVAS_PX];
+static CoverTransition cover;
+static uint32_t artFadeMs = kDefaultFadeMs;  // for the next cover to arrive
+static bool coverVisible = false;  // art mode on screen; otherwise covers snap
 static char artId[kArtIdLen + 1] = "";
 static bool artSeparator = false;
 
@@ -98,6 +104,7 @@ static double lastRxTs = -1;        // keepalives repeat it; only rebase on chan
 
 static uint16_t canvas[CANVAS_PX];
 static bool needsRedraw = true;
+static bool forceRepaint = false;  // canvas was drawn over outside render()
 
 #ifdef AUDIO_REACTIVE
 static void setDisplayMode(DisplayMode mode) {
@@ -136,7 +143,39 @@ static void setBarColor(uint8_t r, uint8_t g, uint8_t b) {
   needsRedraw = true;
 }
 
-// --- Web UI: mode switching, brightness, bar colour + restart from a browser ---
+// Firmware update screen: up arrow over a progress bar. The update blocks
+// loop(), so this draws straight from the upload handler.
+static constexpr int kUpdateBarX = 8;
+static constexpr int kUpdateBarY = 46;
+static constexpr int kUpdateBarW = CANVAS_W - 2 * kUpdateBarX;
+static constexpr int kUpdateBarH = 4;
+
+static void drawUpdateProgress(size_t done, size_t total) {
+  static int lastFill = -1;
+  int fill = total > 0 ? (int)((uint64_t)done * kUpdateBarW / total) : 0;
+  if (done > 0 && fill == lastFill) return;
+  lastFill = fill;
+
+  const uint16_t blue = rgb565(10, 132, 255);
+  memset(canvas, 0, sizeof(canvas));
+  for (int row = 0; row < 10; row++) {  // arrow head
+    for (int x = 31 - row; x <= 32 + row; x++) canvas[(14 + row) * CANVAS_W + x] = blue;
+  }
+  for (int y = 24; y < 36; y++) {  // arrow shaft
+    for (int x = 28; x <= 35; x++) canvas[y * CANVAS_W + x] = blue;
+  }
+  for (int y = kUpdateBarY; y < kUpdateBarY + kUpdateBarH; y++) {
+    for (int x = 0; x < kUpdateBarW; x++) {
+      canvas[y * CANVAS_W + kUpdateBarX + x] = x < fill ? kWhite : gray565(36);
+    }
+  }
+  output.setBrightness(baseBrightness);
+  output.show(canvas);
+}
+
+static void onUpdateFailed() { forceRepaint = true; }
+
+// --- Web UI: mode switching, brightness, bar colour, restart + firmware update ---
 
 static WebServer httpServer(80);
 static Preferences prefs;
@@ -158,6 +197,10 @@ font-size:15px;color:#aaa;padding:4px 2px}
 input[type=range]{flex:1;accent-color:#0a84ff}
 input[type=color]{margin-left:auto;width:48px;height:34px;border:none;padding:0;
 background:none;cursor:pointer}
+h2{font-size:15px;font-weight:600;margin:20px 0 0}
+p{width:min(280px,90vw);margin:0;font-size:13px;color:#aaa;text-align:center;overflow-wrap:anywhere}
+input[type=file]{width:min(280px,90vw);font-size:14px;color:#aaa}
+button:disabled{opacity:.4;cursor:default}
 </style></head><body>
 <h1>Album Art Display</h1>
 <button data-m="art">Art</button>
@@ -167,10 +210,20 @@ background:none;cursor:pointer}
 <label>Brightness<input type="range" id="bri" min="8" max="255"></label>
 <label>Bar colour<input type="color" id="barc"></label>
 <button class="danger" id="restart">Restart device</button>
+<h2>Firmware</h2>
+<p id="ver"></p>
+<input type="file" id="fw" accept=".bin" aria-label="Firmware file">
+<button id="upd" disabled>Update</button>
+<p id="msg" role="status"></p>
 <script>
 const bs=[...document.querySelectorAll('button[data-m]')];
 const bri=document.getElementById('bri'),barc=document.getElementById('barc');
-async function refresh(){try{const s=await(await fetch('/status')).json();
+const $=id=>document.getElementById(id),fw=$('fw'),upd=$('upd'),msg=$('msg');
+let updating=false;
+async function refresh(){if(updating)return;try{const s=await(await fetch('/status')).json();
+if(updating)return;  // an update started meanwhile
+$('ver').textContent='Version '+s.version+(s.pending?' (checking new build)':'');
+$('restart').disabled=s.pending;upd.disabled=s.pending||!fw.files.length;
 bs.forEach(b=>b.classList.toggle('active',b.dataset.m===s.mode));
 if(document.activeElement!==bri)bri.value=s.brightness;
 if(document.activeElement!==barc)barc.value=s.barcolor;}catch(e){}}
@@ -180,6 +233,27 @@ bri.oninput=()=>{clearTimeout(bt);bt=setTimeout(()=>fetch('/brightness?set='+bri
 barc.oninput=()=>{clearTimeout(ct);ct=setTimeout(()=>fetch('/barcolor?set='+barc.value.slice(1),{method:'POST'}),100);};
 document.getElementById('restart').onclick=async()=>{
 if(confirm('Restart the display?'))await fetch('/restart',{method:'POST'});};
+fw.onchange=()=>{msg.textContent='';refresh();};
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+function send(file){return new Promise((ok,bad)=>{const x=new XMLHttpRequest();
+x.open('POST','/update');x.setRequestHeader('X-OTA','1');
+x.setRequestHeader('Content-Type','application/octet-stream');
+x.upload.onprogress=e=>{msg.textContent='Sending '+Math.floor(e.loaded*100/e.total)+'%';};
+x.onload=()=>x.status==200?ok(JSON.parse(x.responseText).build):bad(Error(x.responseText));
+x.onerror=()=>bad(Error('upload interrupted'));x.send(file);});}
+async function waitFor(build){await sleep(3000);
+for(const end=Date.now()+300000;Date.now()<end;await sleep(1500)){let s;
+const c=new AbortController(),t=setTimeout(()=>c.abort(),5000);
+try{s=await(await fetch('/status',{signal:c.signal})).json();}catch(e){continue;}finally{clearTimeout(t);}
+if(s.build!=build)throw Error('the new build did not start properly, so the display went back to '+s.version);
+if(!s.pending)return s.version;
+msg.textContent='Checking the new build. Keep the display powered on.';}
+throw Error('the display did not come back');}
+upd.onclick=async()=>{updating=true;upd.disabled=fw.disabled=$('restart').disabled=true;
+try{const build=await send(fw.files[0]);msg.textContent='Restarting...';
+msg.textContent='Updated to '+await waitFor(build)+'.';}
+catch(e){msg.textContent='Update failed: '+e.message;}
+fw.value='';updating=fw.disabled=false;refresh();};
 refresh();setInterval(refresh,3000);
 </script></body></html>)HTML";
 
@@ -211,10 +285,12 @@ static void webUiBegin() {
     httpServer.send_P(200, "text/html", kWebPage);
   });
   httpServer.on("/status", HTTP_GET, []() {
-    char json[80];
+    char json[256];
     snprintf(json, sizeof(json),
-             "{\"mode\":\"%s\",\"brightness\":%u,\"barcolor\":\"#%02x%02x%02x\"}",
-             displayModeSlug(displayMode), baseBrightness, barR, barG, barB);
+             "{\"mode\":\"%s\",\"brightness\":%u,\"barcolor\":\"#%02x%02x%02x\","
+             "\"version\":\"%s\",\"build\":\"%s\",\"pending\":%s}",
+             displayModeSlug(displayMode), baseBrightness, barR, barG, barB, otaVersion(),
+             otaBuildId().c_str(), otaPending() ? "true" : "false");
     httpServer.send(200, "application/json", json);
   });
   httpServer.on("/mode", HTTP_POST, []() {
@@ -255,6 +331,7 @@ static void webUiBegin() {
     delay(100);  // let the response flush before rebooting
     ESP.restart();
   });
+  otaRegister(httpServer, drawUpdateProgress, onUpdateFailed);
   httpServer.begin();
 
   Serial.printf("web: http://%s/\n", WiFi.localIP().toString().c_str());
@@ -296,6 +373,7 @@ static void handleState(const uint8_t* payload, size_t length) {
   if (!nowPlaying) {
     if (playing) needsRedraw = true;
     playing = false;
+    cover.setMixing(false, millis(), 0);
     return;
   }
 
@@ -304,6 +382,9 @@ static void handleState(const uint8_t* payload, size_t length) {
   artSeparator = doc["separator"] | false;
   artPending = doc["art_pending"] | false;
   duration = doc["duration"] | 0.0;
+  // Sent ahead of the art frame it applies to.
+  artFadeMs = doc["fade_ms"] | kDefaultFadeMs;
+  cover.setMixing(doc["mixing"] | false, millis(), artFadeMs);
   // Keepalives resend the same (position, ts) sample; rebasing on those would
   // rewind the interpolated position, so only rebase on a fresh sample.
   if (!playing || position != lastRxPosition || ts != lastRxTs) {
@@ -324,9 +405,11 @@ static void handleArt(const uint8_t* payload, size_t length) {
   memcpy(artId, payload, kArtIdLen);
   artId[kArtIdLen] = '\0';
   const uint8_t* px = payload + kArtIdLen;  // RGB565 big-endian
+  static uint16_t pixels[CANVAS_PX];  // too big for the stack
   for (int i = 0; i < CANVAS_PX; i++) {
-    artBuf[i] = (uint16_t)(px[2 * i] << 8) | px[2 * i + 1];
+    pixels[i] = (uint16_t)(px[2 * i] << 8) | px[2 * i + 1];
   }
+  cover.setCover(pixels, millis(), coverVisible ? artFadeMs : 0);
   Serial.printf("art: %s\n", artId);
   needsRedraw = true;
 }
@@ -383,7 +466,7 @@ static void drawProgressBar(int fill, bool separator) {
 }
 
 static void composeAndShow(int fill) {
-  memcpy(canvas, artBuf, sizeof(canvas));
+  cover.render(canvas, millis());
   drawProgressBar(fill, artSeparator);
   output.show(canvas);
 }
@@ -471,6 +554,8 @@ static void render() {
   static Mode lastMode = Mode::Art;  // force initial black paint
   static int lastFill = -2;
   static int lastStep = -1;
+  static uint32_t lastCoverMs = 0;
+  static bool wasAnimating = false;
 #ifdef AUDIO_REACTIVE
   static DisplayMode lastDisplayMode = DisplayMode::Art;
   static uint32_t lastVisualizerMs = 0;
@@ -478,12 +563,21 @@ static void render() {
 
   Mode mode = (!wsConnected || !playing) ? Mode::Black
               : (artPending ? Mode::Loading : Mode::Art);
-  bool modeChanged = mode != lastMode;
+  bool modeChanged = forceRepaint || mode != lastMode;
+  forceRepaint = false;
   lastMode = mode;
 #ifdef AUDIO_REACTIVE
   bool displayModeChanged = displayMode != lastDisplayMode;
   lastDisplayMode = displayMode;
 #endif
+
+  coverVisible = mode == Mode::Art;
+#ifdef AUDIO_REACTIVE
+  if (displayMode == DisplayMode::SoundBars || displayMode == DisplayMode::Visualizer) {
+    coverVisible = false;
+  }
+#endif
+  if (!coverVisible) cover.finish();  // don't resume a stale fade later
 
   switch (mode) {
     case Mode::Black:
@@ -542,12 +636,18 @@ static void render() {
       } else
 #endif
       {
-        if (modeChanged || needsRedraw || fill != lastFill
+        uint32_t now = millis();
+        bool animating = cover.animating(now);
+        // One more frame after an animation, to land on the final picture.
+        bool frameDue = (animating || wasAnimating) && now - lastCoverMs >= kTransitionFrameMs;
+        if (modeChanged || needsRedraw || fill != lastFill || frameDue
 #ifdef AUDIO_REACTIVE
             || displayModeChanged
 #endif
         ) {
           composeAndShow(fill);
+          lastCoverMs = now;
+          wasAnimating = animating;
           lastFill = fill;
           needsRedraw = false;
         }
@@ -603,6 +703,8 @@ void setup() {
   }
 
 #ifdef AUDIO_REACTIVE
+  otaBegin();  // before anything a bad build could hang on
+
   // Web-adjustable settings persisted in NVS; loaded before the first paint.
   prefs.begin("display", false);
   baseBrightness = prefs.getUChar("bright", kBaseBrightness);
@@ -656,6 +758,7 @@ void loop() {
   audio.update();
   if (modeButton.update()) nextDisplayMode();
   httpServer.handleClient();
+  otaLoop();
 #ifdef SERVER_MDNS_NAME
   // Server may have rebooted onto a new IP: re-resolve after a minute of
   // failed reconnects.

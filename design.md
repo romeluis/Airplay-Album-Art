@@ -1,6 +1,6 @@
 # AirPlay Album Art Display — System Design
 
-Show the album art of whatever is currently AirPlaying to the HomePods on a 64x64
+Show the album art of whatever is currently AirPlaying to the HomePods and HomeViews on a 64x64
 RGB LED matrix, with a thin white progress bar along the bottom. When nothing is
 playing (or the server is unreachable), the display is solid black.
 
@@ -33,7 +33,7 @@ iPhone / iPad / Mac ──AirPlay──▶  HomePods (multiple rooms)
                                       │  (playback state + artwork)
                                       ▼
                         Mac mini — Python service (launchd)
-                          • monitors all HomePods
+                          • monitors all speakers
                           • arbitrates the "active" source
                           • art → 64x64 RGB565
                           • WebSocket server (push)
@@ -53,39 +53,64 @@ iPhone / iPad / Mac ──AirPlay──▶  HomePods (multiple rooms)
 Python 3.11+, managed with **uv**. Dependencies: `pyatv`, `Pillow`, `websockets`,
 `PyYAML`. Fully asyncio (pyatv is asyncio-native).
 
-### HomePod discovery & monitoring
+### Discovery & monitoring
 
-- HomePods are discovered with pyatv's zeroconf scan.
-- `config.yaml` either lists device identifiers explicitly or sets
-  `discovery.auto: true` to monitor every HomePod found.
-- One pyatv connection + `PushListener` per HomePod. The listener fires on every
-  playback change (play/pause/track change/seek); artwork is fetched via
-  `atv.metadata.artwork()` when the track changes.
-- Connections to HomePods are supervised: on drop, reconnect with exponential
-  backoff (max ~30s). A HomePod being offline is normal, not an error.
+- Speakers are HomePods (`AudioAccessory*`) and HomeViews (`HomeAccessory*`),
+  found with pyatv's zeroconf scan every 60 s.
+- `discovery.auto: true` (default) monitors every speaker found; devices can
+  also be listed in `config.yaml`.
+- One pyatv connection + `PushListener` per speaker. The listener fires on every
+  playback change (play/pause/track change/seek).
+- A device is known by all its AirPlay/RAOP identifiers, compared without
+  punctuation: AirPlay says `AA:BB:CC:DD:EE:FF`, RAOP `AABBCCDDEEFF`.
+- Connections are supervised: on drop, reconnect with exponential backoff (max
+  ~30s). A speaker being offline is normal, and logged once per outage.
 
-### Pairing
+### Pairing HomeViews
 
-HomePods may require one-time AirPlay pairing depending on the Home's access
-settings. Setup flow (documented in `service/README` section of this file):
+HomePods report now-playing to anyone when speaker access is "Everyone" (Home
+app > Home Settings > Speakers & TV). A HomeView also needs one-time pairing
+with a PIN shown on its screen:
 
 ```
-uv run atvremote scan                          # find identifiers
-uv run atvremote --id <ID> --protocol airplay pair   # if prompted for a PIN
+cd service && uv run airplay-art pair
 ```
 
-Resulting credentials go into `config.yaml` under the device entry.
+Credentials are stored in `~/.config/airplay-art/pyatv.json` (mode 0600), and the
+running service picks them up within a minute. Two workarounds for pyatv 0.18.0,
+which predates the HomeView: pairing adds the `X-Apple-Client-Name` header,
+without which no PIN is displayed (postlund/pyatv#2894), and the connection uses
+`MrpTunnel.Force`, because pyatv doesn't know HomeViews report now-playing
+(postlund/pyatv#2952).
 
-### Arbitration (multiple HomePods, separate rooms)
+### Arbitration (multiple speakers)
 
-- Only sessions with `MediaType.Music` count as playing. HomePods often double
-  as TV speakers (Apple TV audio routing) — shows/movies never take over the
-  display; it stays black (or on whichever other HomePod is playing music).
-- **Active source** = the HomePod that most recently transitioned to *playing*.
-- If the active source pauses/stops, fall back to any other HomePod still playing
-  (most recent first). If none, the system is **idle**.
-- Idle → clients are told "nothing playing" → black screen.
-- Stereo pairs appear as a single AirPlay target; no special handling.
+- **Playing** = device state `Playing` or `Seeking`, media type Music, and an
+  artist or album field present. Speakers often double as TV speakers; shows and
+  movies never take over the display, including those labelled Music, which have
+  neither field. (Untagged web audio sends *empty* fields, and does count.)
+- **Active source** = the speaker that most recently started playing. If it
+  stops, fall back to any other still playing. If none, the system is **idle**:
+  clients are told "nothing playing" → black screen.
+- **Groups:** both halves of a stereo pair (shared `tsid`) and all members of an
+  AirPlay group (shared `gid`) report the same playback. The active source
+  doesn't move to another member that started with it, or to any speaker playing
+  the same track, but any member can take over if it drops.
+- **Gaps:** `Idle`, `Loading` or empty metadata between tracks is ridden out for
+  3 s. A pause blanks the display at once.
+
+### Mixing (Automix)
+
+While Apple Music blends two tracks it changes the playback rate, which pyatv
+reports as `Seeking`, typically for 7-19 s, still describing the outgoing track.
+The incoming one appears when the blend ends, already part-way through.
+
+- A rate change after normal playback of the same track, lasting 0.4 s, sets
+  `mixing` in the state frame. It ends with the track change, normal speed, or
+  after 25 s (so sped-up podcasts don't count as an endless mix).
+- The service asks the device for the next queue item, and if that works sends
+  the incoming cover right away with a long fade. If the mix is abandoned, the
+  current cover is sent again.
 
 ### Artwork pipeline
 
@@ -98,7 +123,8 @@ have empty metadata — art resolution waits for metadata and falls back):
    default (configurable via `cache:` in config.yaml). A hit skips everything
    below — replayed tracks resolve instantly.
 2. **Native** — `atv.metadata.artwork()`, retried 4x @ 1.5s (artwork often lags
-   the track-change push by a moment).
+   the track-change push by a moment). After 1 s the online lookups below start
+   alongside it, and the first result wins.
 3. **iTunes Lookup API** by the track's iTunes Store identifier, when present
    (exact match).
 4. **Deezer search API** — field-scoped `artist:"…" track:"…"` queries with
@@ -107,12 +133,18 @@ have empty metadata — art resolution waits for metadata and falls back):
 6. **Music-note placeholder** — gray beamed eighth notes on black, generated
    server-side so it renders identically on every display.
 
+Artwork belongs to the track, not the speaker: a change of source never restarts
+a fetch. Each online provider is independent, so one being unreachable only means
+the next is tried. After showing the placeholder the chain is retried 10 s and
+30 s later.
+
 Successful native/lookup resolutions are written back to the cache; the
 placeholder is never cached (a later replay retries the full chain).
 
 All APIs are keyless. Every non-exact result is validated against the track's
 artist AND title/album (DJ-mix segments etc. carry the artist's name with
-unrelated cover art) — no confident match means black, never a wrong cover.
+unrelated cover art) — no confident match means the placeholder, never a wrong
+cover.
 
 Processing of whichever raw image wins:
 
@@ -144,13 +176,21 @@ only; clients never send application messages (pings are protocol-level).
   "ts": 1730000000.123,      // server epoch seconds when position was sampled
   "art_pending": false,      // an artwork fetch is in flight (see below)
   "art_id": "a1b2c3d4e5f60718",
-  "separator": false
+  "separator": false,
+  "mixing": false,           // Automix is blending into the next track
+  "fade_ms": 600             // crossfade length for the next art frame
 }
 ```
 
-`art_pending` is true from the moment the server starts resolving artwork for a
-new track until the resolution chain finishes (up to ~10s worst case). Clients
-show a loading animation instead of stale art while it is set.
+`art_pending` is true while artwork is being resolved and there is nothing better
+to show: from the start when coming from idle, otherwise after 2.5 s, during
+which the previous cover stays up. Clients show a loading animation while it is
+set.
+
+`fade_ms` is 600 for an ordinary track change, 8000 for the incoming cover during
+a mix, and 2000 for a cover that arrives as a mix ends. It is always sent before
+the art frame it applies to. Clients that don't know `mixing` and `fade_ms` can
+ignore them.
 
 Sent: on every playback change, and every **5 s** as resync/keepalive while
 playing. When idle: `{"type":"state","playing":false}` once, then keepalives.
@@ -170,7 +210,13 @@ Client rule: while `art_pending` is true, show the loading animation; when it
 goes false the currently-held art is correct (a binary frame is only sent when
 the artwork actually changed, so don't wait for one).
 
-### Service management (launchd)
+### Service management
+
+On the Mac mini the service is currently run by the **Home Server** app, which
+starts it, restarts it and keeps its log in `~/.homeserver/logs/airplay-art.log`.
+It checks every 10 s that the port accepts connections; the service leaves those
+checks out of its log. The LaunchAgent below is the standalone alternative and is
+disabled there; don't enable both, as they'd compete for the port.
 
 The service must survive Mac mini reboots and crashes. It runs as a **LaunchAgent**
 with `RunAtLoad` + `KeepAlive`; launchd restarts it on crash and starts it at
@@ -250,6 +296,17 @@ the selected visual mode and stay black/spinner as before.
   last `state` frame, clamped to `duration`. Each incoming `state` re-syncs it —
   smooth motion with zero network chatter.
 
+### Cover transitions
+
+`src/cover_transition.cpp`, ~30 fps while something moves:
+
+- A new cover crossfades from whatever is on screen over `fade_ms`. Covers that
+  arrive while the display is black, loading or in another visual mode appear at
+  once.
+- While `mixing` is set, the current cover pulses slowly with a band of light
+  sweeping across. This gives way to the incoming cover as it dissolves in.
+- When a mix ends before its long fade has, the rest is sped up to `fade_ms`.
+
 ### Connection state machine
 
 ```
@@ -267,6 +324,38 @@ detects a silently dead server, e.g. the Mac mini being powered off.
   request logic — it is a pure listener.
 - **Mac mini off/rebooting** is a non-event: display goes black, the client
   retries forever, and recovers the full state on the next successful connect.
+
+### Over-the-air updates
+
+`src/ota.cpp` (dev-board build) adds firmware updates over the LAN, from the web
+UI at `http://albumart.local/` ("Firmware" section) or a terminal:
+
+```
+cd firmware
+~/.platformio/penv/bin/pio run -t ota              # build + send
+OTA_HOST=192.168.1.50 ~/.platformio/penv/bin/pio run -t ota   # if mDNS fails
+```
+
+The device must be flashed over USB once with an OTA-capable build. For the web
+UI, the file to pick is `.pio/build/hub75-p3-s3-devkit/firmware.bin`. That file
+contains the WiFi password from `secrets.h`: don't share it.
+
+- **Transfer:** `POST /update` with the image as the raw body and an `X-OTA: 1`
+  header. There is no password, so anyone on the LAN can update the display; the
+  header only stops other websites from doing it through a visitor's browser.
+  The display shows an arrow and a progress bar meanwhile.
+- **Slots:** the image goes to the inactive one of the two 3.2 MB app slots, and
+  is only made bootable after its checksum verifies. A failed or interrupted
+  upload leaves the running build untouched.
+- **Trial and rollback:** a new build boots on trial. It is confirmed once
+  `loop()` has run for 30 s with WiFi up; the Mac mini service doesn't need to be
+  reachable. Any reset before that makes the bootloader return to the previous
+  build, and a build that isn't confirmed 3 minutes after boot resets itself.
+  So **don't restart or unplug the display during the trial**, or the update is
+  undone. New uploads are refused (409) until the trial ends.
+- **Status:** `GET /status` reports `version` (`git describe`), `build` (MD5 of
+  the running image, equal to that of its `firmware.bin`) and `pending` (on
+  trial).
 
 ### Idle behavior
 
